@@ -162,9 +162,45 @@ function jump(p,s=0){
   if(playing)speak();
 }
 
+// Neural narrator voices (Kokoro), generated on the device in a background worker
+const workerSrc=`import {KokoroTTS} from 'https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/+esm';
+let m;onmessage=async({data:d})=>{try{
+m??=KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX',{dtype:'q8',device:'wasm',progress_callback:p=>{if(p.status=='progress'&&p.file.endsWith('.onnx'))postMessage({pct:Math.round(p.progress)})}});
+const a=await(await m).generate(d.text,{voice:d.voice,speed:d.speed});postMessage({blob:a.toBlob()})
+}catch(e){m=null;postMessage({err:String(e)})}}`;
+const audio=new Audio(),cache=new Map();
+const silent='data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQIAAAAAAA==';
+let worker,queue=Promise.resolve();
+const isHD=()=>$('voice').value.startsWith('hd:');
+function make(text){
+  const voice=$('voice').value.slice(3),speed=+$('style').value.split(',')[0],key=[voice,speed,text].join('|');
+  if(!cache.has(key)){
+    const job=queue.then(()=>new Promise((res,rej)=>{
+      worker??=new Worker(URL.createObjectURL(new Blob([workerSrc],{type:'text/javascript'})),{type:'module'});
+      worker.onmessage=({data:d})=>{if(d.pct!=null)say(`Downloading the narrator voice: ${d.pct}%`);else d.err?rej(d.err):res(URL.createObjectURL(d.blob))};
+      worker.onerror=e=>{worker.terminate();worker=null;rej(e)};
+      worker.postMessage({text,voice,speed});
+    }));
+    queue=job.catch(()=>cache.delete(key));cache.set(key,job);
+    if(cache.size>8){const [k,v]=cache.entries().next().value;cache.delete(k);v.then(URL.revokeObjectURL,()=>{})}
+  }
+  return cache.get(key);
+}
+async function speakHD(g){
+  mark(true);save();say('Preparing the voice…');
+  try{
+    const url=await make(lines[book.sent]);
+    if(g!=gen||!playing)return;
+    say('');audio.src=url;audio.onended=()=>{if(g==gen&&playing)next()};
+    await audio.play();
+    if(g==gen)lines.slice(book.sent+1,book.sent+3).forEach(t=>make(t).catch(()=>{}));
+  }catch(e){if(g==gen){stop();say('The narrator voice couldn’t play. Check your connection, or pick a device voice.')}}
+}
+
 function speak(){
-  const g=++gen;tts.cancel();
+  const g=++gen;tts?.cancel();audio.pause();
   if(!lines.length)return next();
+  if(isHD())return speakHD(g);
   utter=new SpeechSynthesisUtterance(lines[book.sent]);
   const v=tts.getVoices().find(v=>v.voiceURI==$('voice').value);
   if(v){utter.voice=v;utter.lang=v.lang}
@@ -179,13 +215,13 @@ function next(){
   if(book.page<book.n-1){book.page++;book.sent=0;render();save();setTimeout(()=>playing&&speak())}
   else{stop();render();save();say('You’ve reached the end.')}
 }
-function stop(){playing=false;gen++;tts?.cancel();lock?.release().catch(()=>{});lock=null;$('play').textContent='Play'}
+function stop(){playing=false;gen++;tts?.cancel();audio.pause();lock?.release().catch(()=>{});lock=null;$('play').textContent='Play'}
 const awake=async()=>{try{lock=await navigator.wakeLock.request('screen')}catch(e){}};
 
 $('play').onclick=()=>{
-  if(!tts)return say('This browser can’t read aloud. Open the link in Safari or Chrome.');
+  if(!tts&&!isHD())return say('This browser can’t read aloud. Open the link in Safari or Chrome.');
   if(playing){stop();save();return}
-  say('');playing=true;$('play').textContent='Pause';awake();speak();
+  say('');if(isHD()){audio.src=silent;audio.play().catch(()=>{})}playing=true;$('play').textContent='Pause';awake();speak();
 };
 function step(d){
   const s=book.sent+d;
@@ -200,17 +236,19 @@ $('toc').onchange=e=>{if(e.target.value!=='')jump(+e.target.value)};
 $('back').onclick=()=>{stop();save();$('reader').hidden=true;$('lib').hidden=false;list()};
 
 function voices(){
-  if(!tts)return;
   const good=v=>(/natural|neural|premium|enhanced|siri/i.test(v.name+v.voiceURI)?4:/google|samantha|daniel|karen|rishi/i.test(v.name)?2:0)+(v.lang.startsWith('en')?1:0);
   const s=$('voice');s.textContent='';
-  tts.getVoices().slice().sort((a,b)=>good(b)-good(a)).forEach(v=>s.add(new Option(`${v.name} (${v.lang})`,v.voiceURI)));
-  if(!s.length)s.add(new Option('Device default voice',''));
+  const g=document.createElement('optgroup');g.label='Natural narrators (about 90 MB download)';
+  [['bm_george','George, British man'],['am_michael','Michael, American man'],['bf_emma','Emma, British woman'],['af_heart','Heart, American woman']].forEach(([v,n])=>g.append(new Option(n,'hd:'+v)));
+  s.append(g);
+  (tts?.getVoices()||[]).slice().sort((a,b)=>good(b)-good(a)).forEach(v=>s.add(new Option(`${v.name} (${v.lang})`,v.voiceURI)));
+  s.add(new Option('Device default voice',''));
   const old=pref('voice');if([...s.options].some(o=>o.value==old))s.value=old;
 }
 voices();tts?.addEventListener?.('voiceschanged',voices);
 $('style').value=pref('style')||'1,1';
-$('voice').onchange=$('style').onchange=()=>{pref('voice',$('voice').value);pref('style',$('style').value);if(playing)speak()};
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&playing){awake();if(!tts.speaking)speak()}});
+$('voice').onchange=$('style').onchange=()=>{if(playing&&isHD()){audio.src=silent;audio.play().catch(()=>{})}pref('voice',$('voice').value);pref('style',$('style').value);if(playing)speak()};
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&playing){awake();if(!isHD()&&!tts.speaking)speak()}});
 
 open().then(d=>{db=d;if(!d)say('Storage is blocked here, so books will be lost when you close the page.');list()});
 </script>
