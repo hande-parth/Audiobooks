@@ -27,6 +27,8 @@ small,#msg{color:var(--mute)}
 #text span.on{background:var(--mark);color:var(--markink)}
 #dock{position:sticky;bottom:0;background:var(--bg);border-top:1px solid var(--line);padding:.3rem 0 env(safe-area-inset-bottom,0px)}
 #dock .row{justify-content:center}
+#tools button{background:#5b2a86;color:#fff;border-color:#5b2a86;border-radius:22px}
+#tools #story[aria-pressed=true]{background:#ffe56b;color:#14263a}
 #play{min-width:7rem;background:var(--ink);color:var(--bg)}
 progress{width:100%;accent-color:var(--ink)}
 [hidden]{display:none!important}
@@ -34,6 +36,13 @@ progress{width:100%;accent-color:var(--ink)}
 </head>
 <body>
 <main>
+<div class="row" id="tools">
+  <button id="story" aria-pressed="false">Deep storyteller: off</button>
+  <button id="sleep">Sleep timer: off</button>
+  <button id="night">Night mode</button>
+  <button id="small" aria-label="Smaller text">A−</button><button id="big" aria-label="Larger text">A+</button>
+</div>
+<small>Version 3</small>
 <p id="msg" role="status"></p>
 <section id="lib">
   <h1>Your books</h1>
@@ -191,7 +200,8 @@ async function speakHD(g){
   try{
     const url=await make(lines[book.sent]);
     if(g!=gen||!playing)return;
-    say('');audio.src=url;audio.onended=()=>{if(g==gen&&playing)next()};
+    say('');audio.src=url;audio.onended=()=>later(g);
+    audio.preservesPitch=audio.webkitPreservesPitch=!story;audio.playbackRate=story?.9:1;
     await audio.play();
     if(g==gen)lines.slice(book.sent+1,book.sent+3).forEach(t=>make(t).catch(()=>{}));
   }catch(e){if(g==gen){stop();say('The narrator voice couldn’t play. Check your connection, or pick a device voice.')}}
@@ -205,10 +215,12 @@ function speak(){
   const v=tts.getVoices().find(v=>v.voiceURI==$('voice').value);
   if(v){utter.voice=v;utter.lang=v.lang}
   [utter.rate,utter.pitch]=$('style').value.split(',').map(Number);
-  utter.onend=()=>{if(g==gen&&playing)next()};
+  if(story){utter.rate*=.85;utter.pitch=.7}
+  utter.onend=()=>later(g);
   utter.onerror=e=>{if(g==gen&&!/interrupted|canceled/.test(e.error)){stop();say('The voice stopped. Try Play again or pick another voice.')}};
   tts.speak(utter);mark(true);save();
 }
+const later=g=>setTimeout(()=>{if(g==gen&&playing)next()},story?600:0);
 function next(){
   if(book.sent<lines.length-1){book.sent++;return speak()}
   if(lines.length&&!book.read.includes(book.page))book.read.push(book.page);
@@ -250,6 +262,17 @@ $('style').value=pref('style')||'1,1';
 $('voice').onchange=$('style').onchange=()=>{if(playing&&isHD()){audio.src=silent;audio.play().catch(()=>{})}pref('voice',$('voice').value);pref('style',$('style').value);if(playing)speak()};
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&playing){awake();if(!isHD()&&!tts.speaking)speak()}});
 
+let story=pref('story')=='1',size=+pref('size')||1.15,timer,mins=0;
+const showStory=()=>{$('story').textContent='Deep storyteller: '+(story?'on':'off');$('story').setAttribute('aria-pressed',story)};
+$('story').onclick=()=>{story=!story;pref('story',story?'1':'0');showStory();
+  if(story){$('voice').value='hd:bm_george';pref('voice','hd:bm_george')}
+  if(playing){if(isHD()){audio.src=silent;audio.play().catch(()=>{})}speak()}};
+$('sleep').onclick=()=>{mins=(mins+15)%60;clearTimeout(timer);$('sleep').textContent='Sleep timer: '+(mins?mins+' min':'off');
+  if(mins)timer=setTimeout(()=>{stop();save();mins=0;$('sleep').textContent='Sleep timer: off'},mins*60000)};
+$('night').onclick=()=>{const r=document.documentElement,dark=r.dataset.theme?r.dataset.theme=='dark':matchMedia('(prefers-color-scheme:dark)').matches;r.dataset.theme=dark?'light':'dark'};
+const resize=d=>{size=Math.max(.9,Math.min(2,size+d));$('text').style.fontSize=size+'rem';pref('size',size)};
+$('small').onclick=()=>resize(-.15);$('big').onclick=()=>resize(.15);
+showStory();resize(0);
 open().then(d=>{db=d;if(!d)say('Storage is blocked here, so books will be lost when you close the page.');list()});
 </script>
 </body>
