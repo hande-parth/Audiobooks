@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Read Aloud: PDF audiobook</title>
+<meta name="claude:search" content="A PDF audiobook reader. Add a book PDF, listen to it in your device’s voices, jump by page or chapter, and resume where you left off. Text is highlighted as it is read; also a text-to-speech e-book player.">
+<link href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,400;7..72,700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--bg:#eef2f5;--card:#fff;--ink:#14263a;--mute:#526579;--line:#cdd7e0;--mark:#ffe56b;--markink:#14263a;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#0f1b29;--card:#182739;--ink:#e6edf4;--mute:#9db0c3;--line:#30445a;--mark:#f2d24a}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#0f1b29;--card:#182739;--ink:#e6edf4;--mute:#9db0c3;--line:#30445a;--mark:#f2d24a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif}
+main{max-width:40rem;margin:auto;padding:1rem}
+h1,h2{font-family:Literata,Georgia,serif;margin:.3rem 0}
+button,select,input,.add{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.55rem .7rem;min-height:44px}
+button,.add{cursor:pointer}
+.add{display:inline-block;background:var(--ink);color:var(--bg)}
+.row{display:flex;gap:.5rem;align-items:center;margin:.5rem 0;flex-wrap:wrap}
+.row select{flex:1;min-width:0}
+.book{display:flex;gap:.5rem;margin:.5rem 0}
+.book button:first-child{flex:1;text-align:left}
+small,#msg{color:var(--mute)}
+#text{font:1.15rem/1.75 Literata,Georgia,serif;padding:.5rem 0 1rem}
+#text span{cursor:pointer}
+#text span.on{background:var(--mark);color:var(--markink)}
+#dock{position:sticky;bottom:0;background:var(--bg);border-top:1px solid var(--line);padding:.3rem 0 env(safe-area-inset-bottom,0px)}
+#dock .row{justify-content:center}
+#play{min-width:7rem;background:var(--ink);color:var(--bg)}
+progress{width:100%;accent-color:var(--ink)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<p id="msg" role="status"></p>
+<section id="lib">
+  <h1>Your books</h1>
+  <label class="add">Add a PDF<input id="file" type="file" accept="application/pdf" hidden></label>
+  <div id="books"></div>
+  <p><small>Books stay on this device, in this browser. Nothing is uploaded.</small></p>
+</section>
+<section id="reader" hidden>
+  <button id="back">All books</button>
+  <h2 id="title"></h2>
+  <progress id="bar" max="1" value="0"></progress>
+  <small id="stats"></small>
+  <div class="row"><select id="toc" aria-label="Chapter or section"></select></div>
+  <div class="row">
+    <button id="pp">Previous page</button>
+    <label>Page <input id="num" type="number" min="1" style="width:5rem"></label>
+    <button id="np">Next page</button>
+  </div>
+  <input id="slide" type="range" min="1" style="width:100%" aria-label="Scroll through pages">
+  <div id="text"></div>
+  <div id="dock">
+    <div class="row"><button id="ps">Back a line</button><button id="play">Play</button><button id="ns">Skip a line</button></div>
+    <div class="row">
+      <select id="voice" aria-label="Voice"></select>
+      <select id="style" aria-label="Reading style">
+        <option value="1,1">Natural</option><option value="0.85,0.95">Bedtime</option>
+        <option value="0.95,0.85">Deep narrator</option><option value="1.25,1">Brisk</option><option value="1.6,1">Fast review</option>
+      </select>
+    </div>
+  </div>
+</section>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js"></script>
+<script>
+const $=id=>document.getElementById(id), tts=window.speechSynthesis;
+let db, mem={books:new Map(),content:new Map()}, book, data, lines=[], playing=false, gen=0, utter, lock;
+const say=t=>$('msg').textContent=t;
+const pref=(k,v)=>{try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v)}catch(e){return null}};
+
+const open=()=>new Promise(res=>{try{const r=indexedDB.open('readaloud',1);
+  r.onupgradeneeded=()=>{r.result.createObjectStore('books',{keyPath:'id'});r.result.createObjectStore('content',{keyPath:'id'})};
+  r.onsuccess=()=>res(r.result);r.onerror=()=>res(null)}catch(e){res(null)}});
+function idb(store,op,arg){
+  if(!db){const m=mem[store];return Promise.resolve(op=='put'?m.set(arg.id,arg):op=='get'?m.get(arg):op=='delete'?m.delete(arg):[...m.values()])}
+  return new Promise((res,rej)=>{const t=db.transaction(store,op[0]=='g'?'readonly':'readwrite'),r=t.objectStore(store)[op](arg);
+    t.oncomplete=()=>res(r.result);t.onerror=t.onabort=()=>rej(t.error)});
+}
+const save=()=>book&&idb('books','put',book).catch(()=>say('Couldn’t save your place. Device storage may be full.'));
+
+async function list(){
+  const all=await idb('books','getAll');$('books').textContent='';
+  if(!all.length)$('books').textContent='No books yet. Add a PDF to start listening.';
+  for(const b of all){
+    const d=document.createElement('div'),o=document.createElement('button'),x=document.createElement('button');
+    d.className='book';o.textContent=`${b.title} (page ${b.page+1} of ${b.n}, ${b.read.length} read)`;
+    o.onclick=()=>show(b);x.textContent='Delete';
+    x.onclick=async()=>{if(x.textContent=='Delete'){x.textContent='Tap to confirm';return}
+      await idb('books','delete',b.id);await idb('content','delete',b.id);list()};
+    d.append(o,x);$('books').append(d);
+  }
+}
+
+$('file').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;e.target.value='';
+  try{
+    say('Opening the PDF…');
+    const pdf=await pdfjsLib.getDocument({data:await f.arrayBuffer(),isEvalSupported:false}).promise;
+    const pages=[],toc=[];
+    for(let i=1;i<=pdf.numPages;i++){
+      const c=await(await pdf.getPage(i)).getTextContent();
+      pages.push(c.items.map(t=>t.str+(t.hasEOL?'\n':'')).join('')
+        .replace(/^\s*\d+\s*$/gm,'').replace(/(\p{L})-\n(\p{Ll})/gu,'$1$2').replace(/[ \t]+/g,' ').replace(/^((?:chapter|part|section)\b.{0,60}[^.!?…\s])$/gim,'$1.').trim());
+      if(i%10==0)say(`Reading page ${i} of ${pdf.numPages}…`);
+    }
+    const walk=async(items,depth)=>{for(const it of items||[]){
+      try{const d=typeof it.dest=='string'?await pdf.getDestination(it.dest):it.dest;
+        toc.push({t:'\u2003'.repeat(depth)+it.title,p:await pdf.getPageIndex(d[0])})}catch(err){}
+      await walk(it.items,depth+1)}};
+    await walk(await pdf.getOutline(),0);
+    if(!toc.length)pages.forEach((t,p)=>{const m=t.match(/^\s*((chapter|part|section)\s+[\dIVXLC]+.*)/i);if(m)toc.push({t:m[1].slice(0,70),p})});
+    if(!pages.join('').trim()){say('This PDF has no selectable text (it’s probably scanned). Run it through OCR first, then add it again.');return}
+    const id=Date.now(),b={id,title:f.name.replace(/\.pdf$/i,''),n:pages.length,page:0,sent:0,read:[]};
+    await idb('content','put',{id,pages,toc});await idb('books','put',b);
+    navigator.storage?.persist?.();
+    say('');show(b);
+  }catch(err){say('Couldn’t add that file. Check that it isn’t password-protected and that the device has free space.')}
+};
+
+function split(t){
+  const out=[];
+  for(let s of t.replace(/\s+/g,' ').match(/.+?(?:[.!?…]+["'”’)\]]*(?=\s|$)|$)/g)||[]){
+    s=s.trim();
+    while(s.length>220){let c=s.lastIndexOf(', ',220);if(c<80)c=s.lastIndexOf(' ',220);if(c<1)c=219;out.push(s.slice(0,c+1));s=s.slice(c+1).trim()}
+    if(s)out.push(s);
+  }
+  return out;
+}
+
+async function show(b){
+  data=await idb('content','get',b.id);book=b;
+  $('lib').hidden=true;$('reader').hidden=false;$('title').textContent=b.title;
+  $('slide').max=$('num').max=b.n;
+  const t=$('toc');t.textContent='';
+  t.add(new Option(data.toc.length?'Jump to a chapter or section':'No chapters found. Use pages.',''));
+  data.toc.forEach(c=>t.add(new Option(c.t,c.p)));
+  render();
+}
+function render(){
+  const p=book.page;lines=split(data.pages[p]);
+  book.sent=Math.min(book.sent,Math.max(lines.length-1,0));
+  $('text').textContent=lines.length?'':'This page has no text.';
+  lines.forEach((l,i)=>{const s=document.createElement('span');s.textContent=l+' ';s.onclick=()=>jump(p,i);$('text').append(s)});
+  $('num').value=$('slide').value=p+1;
+  const cur=data.toc.filter(c=>c.p<=p).pop();$('toc').value='';
+  $('bar').value=book.read.length/book.n;
+  $('stats').textContent=`${book.read.length} of ${book.n} pages read (${Math.round(100*book.read.length/book.n)}%)${cur?'. Now in: '+cur.t.trim():''}`;
+  mark(false);
+}
+function mark(scroll){
+  [...$('text').children].forEach((s,i)=>s.classList.toggle('on',i==book.sent));
+  if(scroll)$('text').children[book.sent]?.scrollIntoView({block:'center'});
+}
+function jump(p,s=0){
+  book.page=Math.max(0,Math.min(book.n-1,p));book.sent=s;render();save();
+  if(playing)speak();
+}
+
+function speak(){
+  const g=++gen;tts.cancel();
+  if(!lines.length)return next();
+  utter=new SpeechSynthesisUtterance(lines[book.sent]);
+  const v=tts.getVoices().find(v=>v.voiceURI==$('voice').value);
+  if(v){utter.voice=v;utter.lang=v.lang}
+  [utter.rate,utter.pitch]=$('style').value.split(',').map(Number);
+  utter.onend=()=>{if(g==gen&&playing)next()};
+  utter.onerror=e=>{if(g==gen&&!/interrupted|canceled/.test(e.error)){stop();say('The voice stopped. Try Play again or pick another voice.')}};
+  tts.speak(utter);mark(true);save();
+}
+function next(){
+  if(book.sent<lines.length-1){book.sent++;return speak()}
+  if(lines.length&&!book.read.includes(book.page))book.read.push(book.page);
+  if(book.page<book.n-1){book.page++;book.sent=0;render();save();setTimeout(()=>playing&&speak())}
+  else{stop();render();save();say('You’ve reached the end.')}
+}
+function stop(){playing=false;gen++;tts?.cancel();lock?.release().catch(()=>{});lock=null;$('play').textContent='Play'}
+const awake=async()=>{try{lock=await navigator.wakeLock.request('screen')}catch(e){}};
+
+$('play').onclick=()=>{
+  if(!tts)return say('This browser can’t read aloud. Open the link in Safari or Chrome.');
+  if(playing){stop();save();return}
+  say('');playing=true;$('play').textContent='Pause';awake();speak();
+};
+function step(d){
+  const s=book.sent+d;
+  if(s<0){if(book.page>0){jump(book.page-1,split(data.pages[book.page-1]).length-1)}return}
+  if(s>=lines.length)return jump(book.page+1);
+  book.sent=s;mark(true);save();if(playing)speak();
+}
+$('ps').onclick=()=>step(-1);$('ns').onclick=()=>step(1);
+$('pp').onclick=()=>jump(book.page-1);$('np').onclick=()=>jump(book.page+1);
+$('num').onchange=$('slide').onchange=e=>jump((+e.target.value||1)-1);
+$('toc').onchange=e=>{if(e.target.value!=='')jump(+e.target.value)};
+$('back').onclick=()=>{stop();save();$('reader').hidden=true;$('lib').hidden=false;list()};
+
+function voices(){
+  if(!tts)return;
+  const good=v=>(/natural|neural|premium|enhanced|siri/i.test(v.name+v.voiceURI)?4:/google|samantha|daniel|karen|rishi/i.test(v.name)?2:0)+(v.lang.startsWith('en')?1:0);
+  const s=$('voice');s.textContent='';
+  tts.getVoices().slice().sort((a,b)=>good(b)-good(a)).forEach(v=>s.add(new Option(`${v.name} (${v.lang})`,v.voiceURI)));
+  if(!s.length)s.add(new Option('Device default voice',''));
+  const old=pref('voice');if([...s.options].some(o=>o.value==old))s.value=old;
+}
+voices();tts?.addEventListener?.('voiceschanged',voices);
+$('style').value=pref('style')||'1,1';
+$('voice').onchange=$('style').onchange=()=>{pref('voice',$('voice').value);pref('style',$('style').value);if(playing)speak()};
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&playing){awake();if(!tts.speaking)speak()}});
+
+open().then(d=>{db=d;if(!d)say('Storage is blocked here, so books will be lost when you close the page.');list()});
+</script>
+</body>
+</html>
